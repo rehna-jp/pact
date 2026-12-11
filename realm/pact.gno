@@ -1,9 +1,9 @@
-// Package commit is group habit accountability with stakes.
+// Package pact is group habit accountability with stakes.
 //
-// Step 1: invite-only groups, staking in GNOT, and a full refund when a group
-// does not reach the minimum size. Check-ins and settlement are not written yet,
-// so stakes in a group that DOES start cannot be withdrawn from this version.
-package commit
+// Steps 1 and 2: invite-only groups, staking in GNOT, a refund when a group does
+// not reach the minimum size, check-ins and disputes. Settlement is not written
+// yet, so stakes in a group that DOES start cannot be withdrawn from this version.
+package pact
 
 import (
 	"chain"
@@ -27,23 +27,30 @@ const (
 
 	maxNameLen = 50
 
-	maxJoinMinutes     int64 = 7 * 24 * 60   // 7 days
-	maxDurationMinutes int64 = 365 * 24 * 60 // 1 year
+	maxJoinMinutes    int64 = 7 * 24 * 60 // 7 days
+	maxRoundMinutes   int64 = 7 * 24 * 60 // 7 days
+	maxRounds               = 60
+	maxDisputeMinutes int64 = 7 * 24 * 60 // 7 days
+
+	defaultDisputeMinutes int64 = 24 * 60
 )
 
 type member struct {
 	addr     address
 	joined   bool // has paid the stake
 	refunded bool
+	checkins []*checkin // at most one per round, oldest first
 }
 
 type group struct {
-	id      int
-	name    string
-	stake   int64     // ugnot each member pays
-	startAt int64     // unix seconds; joining closes here
-	endAt   int64     // unix seconds
-	members []*member // creator first, then invitees
+	id        int
+	name      string
+	stake     int64     // ugnot each member pays
+	startAt   int64     // unix seconds; joining closes and round 1 starts here
+	roundSecs int64     // one check-in is allowed per round
+	rounds    int       // number of rounds
+	window    int64     // seconds a check-in stays open to disputes
+	members   []*member // creator first, then invitees
 }
 
 var (
@@ -55,8 +62,10 @@ var (
 // the stake every member must pay, and counts as the creator's own stake.
 //
 // invitees is a comma-separated list of addresses. joinMinutes is how long
-// friends have to join; the habit then runs for durationMinutes.
-func CreateGroup(cur realm, name string, invitees string, joinMinutes int64, durationMinutes int64) int {
+// friends have to join. The habit then runs for the given number of rounds of
+// roundMinutes each (1440 for daily). disputeMinutes is how long each check-in
+// can be disputed; 0 means 24 hours.
+func CreateGroup(cur realm, name string, invitees string, joinMinutes int64, roundMinutes int64, rounds int, disputeMinutes int64) int {
 	stake := receivedStake(cur)
 	creator := cur.Previous().Address()
 
@@ -70,8 +79,17 @@ func CreateGroup(cur realm, name string, invitees string, joinMinutes int64, dur
 	if joinMinutes < 1 || joinMinutes > maxJoinMinutes {
 		panic("joinMinutes must be between 1 and " + strconv.FormatInt(maxJoinMinutes, 10))
 	}
-	if durationMinutes < 1 || durationMinutes > maxDurationMinutes {
-		panic("durationMinutes must be between 1 and " + strconv.FormatInt(maxDurationMinutes, 10))
+	if roundMinutes < 1 || roundMinutes > maxRoundMinutes {
+		panic("roundMinutes must be between 1 and " + strconv.FormatInt(maxRoundMinutes, 10))
+	}
+	if rounds < 1 || rounds > maxRounds {
+		panic("rounds must be between 1 and " + strconv.Itoa(maxRounds))
+	}
+	if disputeMinutes == 0 {
+		disputeMinutes = defaultDisputeMinutes
+	}
+	if disputeMinutes < 1 || disputeMinutes > maxDisputeMinutes {
+		panic("disputeMinutes must be 0 (24 hours) or up to " + strconv.FormatInt(maxDisputeMinutes, 10))
 	}
 
 	members := []*member{{addr: creator, joined: true}}
@@ -97,12 +115,14 @@ func CreateGroup(cur realm, name string, invitees string, joinMinutes int64, dur
 	now := time.Now().Unix()
 	lastID++
 	g := &group{
-		id:      lastID,
-		name:    name,
-		stake:   stake,
-		startAt: now + joinMinutes*60,
-		endAt:   now + joinMinutes*60 + durationMinutes*60,
-		members: members,
+		id:        lastID,
+		name:      name,
+		stake:     stake,
+		startAt:   now + joinMinutes*60,
+		roundSecs: roundMinutes * 60,
+		rounds:    rounds,
+		window:    disputeMinutes * 60,
+		members:   members,
 	}
 	groups.Set(key(g.id), g)
 
@@ -137,10 +157,7 @@ func Join(cur realm, id int) {
 // Refund returns the caller's stake when joining closed with too few members.
 func Refund(cur realm, id int) {
 	mustBeCurrent(cur)
-	// Coins attached here would be stuck in the realm, so refuse them.
-	if len(unsafe.OriginSend()) != 0 {
-		panic("do not send coins with Refund")
-	}
+	refuseCoins()
 	caller := cur.Previous().Address()
 
 	g := mustGroup(id)
@@ -169,6 +186,13 @@ func mustBeCurrent(cur realm) {
 	}
 }
 
+// refuseCoins stops coins attached to a free call from getting stuck here.
+func refuseCoins() {
+	if len(unsafe.OriginSend()) != 0 {
+		panic("do not send coins with this call")
+	}
+}
+
 // receivedStake returns the ugnot that actually arrived with this call.
 // The two checks belong together: only for a direct user call is the
 // OriginSend amount guaranteed to have been paid to this realm.
@@ -185,10 +209,11 @@ func receivedStake(cur realm) int64 {
 }
 
 const (
-	statusOpen   = "open for joining"
-	statusActive = "active"
-	statusEnded  = "ended"
-	statusFailed = "not enough members"
+	statusOpen    = "open for joining"
+	statusActive  = "active"
+	statusClosing = "last disputes open"
+	statusEnded   = "ended"
+	statusFailed  = "not enough members"
 )
 
 func (g *group) status(now int64) string {
@@ -197,12 +222,20 @@ func (g *group) status(now int64) string {
 		return statusOpen
 	case g.joinedCount() < minMembers:
 		return statusFailed
-	case now < g.endAt:
+	case now < g.endAt():
 		return statusActive
+	case now < g.endAt()+g.window:
+		return statusClosing
 	default:
 		return statusEnded
 	}
 }
+
+// endAt is when the last round closes.
+func (g *group) endAt() int64 { return g.startAt + g.roundSecs*int64(g.rounds) }
+
+// currentRound is the round (from 1) running at now. Only valid while active.
+func (g *group) currentRound(now int64) int { return int((now-g.startAt)/g.roundSecs) + 1 }
 
 func (g *group) find(addr address) *member {
 	for _, m := range g.members {

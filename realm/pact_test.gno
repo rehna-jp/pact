@@ -1,4 +1,4 @@
-package commit
+package pact
 
 import (
 	"chain"
@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	pkgPath = "gno.land/r/demo/commit/v0"
+	pkgPath = "gno.land/r/demo/pact/v0"
 	stake   = int64(2000000) // 2 GNOT
 )
 
@@ -69,7 +69,7 @@ func skipMinutes(n int64) { testing.SkipHeights(n * 12) }
 
 func TestCreateAndJoin(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, stake))
-	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 120)
+	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 60, 2, 1)
 	g := mustGroup(id)
 	uassert.Equal(t, stake, g.pot())
 	uassert.Equal(t, statusOpen, g.status(now()))
@@ -84,7 +84,9 @@ func TestCreateAndJoin(cur realm, t *testing.T) {
 
 	skipMinutes(61)
 	uassert.Equal(t, statusActive, g.status(now()))
-	skipMinutes(120)
+	skipMinutes(119)
+	uassert.Equal(t, statusClosing, g.status(now()))
+	skipMinutes(1)
 	uassert.Equal(t, statusEnded, g.status(now()))
 }
 
@@ -96,27 +98,33 @@ func TestCreateRejectsBadInput(cur realm, t *testing.T) {
 		name     string
 		invitees string
 		join     int64
-		duration int64
+		round    int64
+		rounds   int
+		window   int64
 	}{
-		{"name must be", stake, "  ", friends, 60, 60},
-		{"name must be", stake, strings.Repeat("x", 51), friends, 60, 60},
-		{"stake must be", minStake - 1, "run", friends, 60, 60},
-		{"stake must be", maxStake + 1, "run", friends, 60, 60},
-		{"joinMinutes", stake, "run", friends, 0, 60},
-		{"joinMinutes", stake, "run", friends, maxJoinMinutes + 1, 60},
-		{"durationMinutes", stake, "run", friends, 60, 0},
-		{"durationMinutes", stake, "run", friends, 60, maxDurationMinutes + 1},
-		{"invalid invitee", stake, "run", "bob,carol", 60, 60},
-		{"invalid invitee", stake, "run", "", 60, 60},
-		{"invite at least", stake, "run", invite(bob), 60, 60},
-		{"listed twice", stake, "run", invite(bob, bob), 60, 60},
-		{"listed twice", stake, "run", invite(alice, bob), 60, 60},
+		{"name must be", stake, "  ", friends, 60, 60, 1, 0},
+		{"name must be", stake, strings.Repeat("x", 51), friends, 60, 60, 1, 0},
+		{"stake must be", minStake - 1, "run", friends, 60, 60, 1, 0},
+		{"stake must be", maxStake + 1, "run", friends, 60, 60, 1, 0},
+		{"joinMinutes", stake, "run", friends, 0, 60, 1, 0},
+		{"joinMinutes", stake, "run", friends, maxJoinMinutes + 1, 60, 1, 0},
+		{"roundMinutes", stake, "run", friends, 60, 0, 1, 0},
+		{"roundMinutes", stake, "run", friends, 60, maxRoundMinutes + 1, 1, 0},
+		{"rounds must be", stake, "run", friends, 60, 60, 0, 0},
+		{"rounds must be", stake, "run", friends, 60, 60, maxRounds + 1, 0},
+		{"disputeMinutes", stake, "run", friends, 60, 60, 1, -1},
+		{"disputeMinutes", stake, "run", friends, 60, 60, 1, maxDisputeMinutes + 1},
+		{"invalid invitee", stake, "run", "bob,carol", 60, 60, 1, 0},
+		{"invalid invitee", stake, "run", "", 60, 60, 1, 0},
+		{"invite at least", stake, "run", invite(bob), 60, 60, 1, 0},
+		{"listed twice", stake, "run", invite(bob, bob), 60, 60, 1, 0},
+		{"listed twice", stake, "run", invite(alice, bob), 60, 60, 1, 0},
 	}
 	before := lastID
 	for _, c := range cases {
 		testing.SetRealm(pay(alice, c.amount))
 		uassert.AbortsContains(t, cur, c.want, func() {
-			CreateGroup(cross(cur), c.name, c.invitees, c.join, c.duration)
+			CreateGroup(cross(cur), c.name, c.invitees, c.join, c.round, c.rounds, c.window)
 		})
 	}
 
@@ -126,14 +134,14 @@ func TestCreateRejectsBadInput(cur realm, t *testing.T) {
 	}
 	testing.SetRealm(pay(alice, stake))
 	uassert.AbortsContains(t, cur, "at most", func() {
-		CreateGroup(cross(cur), "run", invite(many...), 60, 60)
+		CreateGroup(cross(cur), "run", invite(many...), 60, 60, 1, 0)
 	})
 	uassert.Equal(t, before, lastID)
 }
 
 func TestJoinRules(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, stake))
-	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 120)
+	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 60, 2, 1)
 
 	testing.SetRealm(pay(eve, stake))
 	uassert.AbortsContains(t, cur, "not invited", func() { Join(cross(cur), id) })
@@ -166,19 +174,19 @@ func TestJoinRules(cur realm, t *testing.T) {
 // direct wallet call may stake.
 func TestOtherRealmCannotStake(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, stake))
-	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 120)
+	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 60, 2, 1)
 	testing.SetRealm(testing.NewCodeRealm("gno.land/r/demo/attacker"))
 	testing.SetOriginSend(ugnot(stake))
 
 	uassert.AbortsContains(t, cur, "directly from your wallet", func() { Join(cross(cur), id) })
 	uassert.AbortsContains(t, cur, "directly from your wallet", func() {
-		CreateGroup(cross(cur), "run", invite(bob, carol), 60, 60)
+		CreateGroup(cross(cur), "run", invite(bob, carol), 60, 60, 1, 0)
 	})
 }
 
 func TestRefundWhenGroupFails(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, stake))
-	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 120)
+	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 60, 2, 1)
 	testing.SetRealm(pay(bob, stake))
 	Join(cross(cur), id) // only 2 of the 3 needed
 
@@ -196,7 +204,7 @@ func TestRefundWhenGroupFails(cur realm, t *testing.T) {
 
 	testing.SetRealm(testing.NewUserRealm(alice))
 	testing.SetOriginSend(ugnot(1))
-	uassert.AbortsContains(t, cur, "do not send coins", func() { Refund(cross(cur), id) })
+	uassert.AbortsContains(t, cur, "do not send coins with this call", func() { Refund(cross(cur), id) })
 
 	aliceBefore, realmBefore := balance(alice), balance(realmAddr)
 	testing.SetRealm(act(alice))
@@ -217,7 +225,7 @@ func TestRefundWhenGroupFails(cur realm, t *testing.T) {
 
 func TestNoRefundOnceStarted(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, stake))
-	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 120)
+	id := CreateGroup(cross(cur), "Morning run", invite(bob, carol, dave), 60, 60, 2, 1)
 	testing.SetRealm(pay(bob, stake))
 	Join(cross(cur), id)
 	testing.SetRealm(pay(carol, stake))
@@ -232,7 +240,7 @@ func TestNoRefundOnceStarted(cur realm, t *testing.T) {
 
 func TestRender(cur realm, t *testing.T) {
 	testing.SetRealm(pay(alice, 1500000))
-	id := CreateGroup(cross(cur), "[click](http://evil) <b>", invite(bob, carol), 60, 60)
+	id := CreateGroup(cross(cur), "[click](http://evil) <b>", invite(bob, carol), 60, 60, 1, 0)
 
 	home := Render("")
 	uassert.True(t, strings.Contains(home, "pot 1.5 GNOT"))
